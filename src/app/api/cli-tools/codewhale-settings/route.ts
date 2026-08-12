@@ -2,6 +2,7 @@
 
 import { NextResponse } from "next/server";
 import fs from "fs/promises";
+import os from "node:os";
 import path from "path";
 import { requireCliToolsAuth } from "@/lib/api/requireCliToolsAuth";
 import {
@@ -24,12 +25,19 @@ const TOOL_ID = "codewhale";
  * its config from ~/.codewhale/config.toml. Users upgrading from the old
  * DeepSeek TUI binary may still have ~/.deepseek/config.toml around, so we
  * read/write that path as a legacy fallback.
+ *
+ * Home-scoped joins use `os.homedir()` + `turbopackIgnore` — never
+ * `process.env.HOME ?? "~"`. The `"~"` fallback is a project-relative path
+ * that makes Turbopack NFT walk the whole repo ("Encountered unexpected
+ * file in NFT list" via next.config.mjs). Same pattern as #9560 / openapi
+ * spec route.
  */
 const getPrimaryConfigPath = (): string =>
-  getCliPrimaryConfigPath(TOOL_ID) ?? path.join(process.env.HOME ?? "~", ".codewhale", "config.toml");
+  getCliPrimaryConfigPath(TOOL_ID) ??
+  path.join(/* turbopackIgnore: true */ os.homedir(), ".codewhale", "config.toml");
 
 const getLegacyConfigPath = (): string =>
-  path.join(process.env.HOME ?? "~", ".deepseek", "config.toml");
+  path.join(/* turbopackIgnore: true */ os.homedir(), ".deepseek", "config.toml");
 
 const getPrimaryConfigDir = () => path.dirname(getPrimaryConfigPath());
 
@@ -109,10 +117,7 @@ export async function GET(request: Request) {
       configPath: getPrimaryConfigPath(),
     });
   } catch (err) {
-    return NextResponse.json(
-      { error: { message: sanitizeErrorMessage(err) } },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: { message: sanitizeErrorMessage(err) } }, { status: 500 });
   }
 }
 
@@ -127,10 +132,7 @@ export async function POST(request: Request) {
   try {
     rawBody = await request.json();
   } catch {
-    return NextResponse.json(
-      { error: { message: "Invalid JSON body" } },
-      { status: 400 }
-    );
+    return NextResponse.json({ error: { message: "Invalid JSON body" } }, { status: 400 });
   }
 
   try {
@@ -181,10 +183,7 @@ export async function POST(request: Request) {
       configPath: primaryPath,
     });
   } catch (err) {
-    return NextResponse.json(
-      { error: { message: sanitizeErrorMessage(err) } },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: { message: sanitizeErrorMessage(err) } }, { status: 500 });
   }
 }
 
@@ -227,9 +226,6 @@ export async function DELETE(request: Request) {
       message: "CodeWhale settings removed successfully",
     });
   } catch (err) {
-    return NextResponse.json(
-      { error: { message: sanitizeErrorMessage(err) } },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: { message: sanitizeErrorMessage(err) } }, { status: 500 });
   }
 }

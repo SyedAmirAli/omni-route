@@ -1,0 +1,1 @@
+- fix(build): scope CodeWhale CLI config paths with `os.homedir()` + `turbopackIgnore` so Turbopack NFT no longer treats `"~"` as a project-relative path and traces the whole repo
