@@ -1,0 +1,100 @@
+# ──────────────────────────────────────────────────────────────────────
+#  OmniRoute — Docker Compose (GHCR pull, production server)
+# ──────────────────────────────────────────────────────────────────────
+#
+#  Runs a pre-built image pulled from GHCR — no build step. Use this on
+#  the production server; use docker-compose.prod.yml when you want the
+#  server to build from source instead.
+#
+#  Usage:
+#    docker compose -f docker-compose.ghcr.yml pull
+#    docker compose -f docker-compose.ghcr.yml up -d
+#    docker compose -f docker-compose.ghcr.yml logs -f
+#    docker compose -f docker-compose.ghcr.yml down
+#
+#  Prerequisites on the server:
+#    1. A .env file next to this file (env_file below is required).
+#       Generate real secrets — never ship the .env.example defaults:
+#         JWT_SECRET=$(openssl rand -base64 48)
+#         API_KEY_SECRET=$(openssl rand -hex 32)
+#         INITIAL_PASSWORD=<something other than CHANGEME>
+#    2. `docker login ghcr.io` if the package is private.
+#    3. Set LIVE_WS_ALLOWED_ORIGINS to your real public origin — the
+#       localhost defaults block WebSocket connections from a domain.
+#
+#  Image tag: built from the `runner-base` stage (lean, no Chromium).
+#  For web-cookie providers (gemini-web, claude-web, claude-turnstile)
+#  switch to the `-web` tag, which ships Playwright + Chromium:
+#    image: ghcr.io/syedamirali/omni-route:3.8.50-web
+# ──────────────────────────────────────────────────────────────────────
+
+services:
+  # No Redis sidecar — this stack uses the Redis already running on the HOST.
+  # See the REDIS_URL / extra_hosts notes below for the two host-side
+  # prerequisites (bind address and firewall).
+  omniroute-prod:
+    container_name: omniroute-prod
+    image: ghcr.io/syedamirali/omni-route:${OMNIROUTE_TAG:-3.8.50}
+    restart: unless-stopped
+    stop_grace_period: 40s
+    env_file: .env
+    environment:
+      - NODE_ENV=production
+      - PORT=${PORT:-20128}
+      - DASHBOARD_PORT=${DASHBOARD_PORT:-20128}
+      - API_PORT=${API_PORT:-20129}
+      - API_HOST=${API_HOST:-0.0.0.0}
+      - LIVE_WS_PORT=${LIVE_WS_PORT:-20132}
+      - LIVE_WS_HOST=${LIVE_WS_HOST:-0.0.0.0}
+      # Public origin — must match the domain nginx serves, or the live
+      # dashboard WebSocket handshake is rejected on origin check.
+      - LIVE_WS_ALLOWED_ORIGINS=${LIVE_WS_ALLOWED_ORIGINS:-https://omniroute.krishi.cloud}
+      # Handed to the browser via the /api/v1/ws handshake. Pre-built
+      # images cannot see a build-time NEXT_PUBLIC_* value, so the server
+      # supplies it at runtime (src/app/api/v1/ws/route.ts:16).
+      - NEXT_PUBLIC_LIVE_WS_PUBLIC_URL=${NEXT_PUBLIC_LIVE_WS_PUBLIC_URL:-wss://omniroute.krishi.cloud/live}
+      - HOSTNAME=0.0.0.0
+      - DATA_DIR=/app/data
+      # Host Redis, not a sidecar. `host.docker.internal` resolves via the
+      # extra_hosts entry below. With a password: redis://:PASS@host.docker.internal:6379
+      - REDIS_URL=${REDIS_URL:-redis://host.docker.internal:6379}
+      - OMNIROUTE_BASE_PATH=${OMNIROUTE_BASE_PATH:-}
+    # On Linux `host.docker.internal` does not exist by default (unlike Docker
+    # Desktop). host-gateway maps it to the bridge gateway (usually 172.17.0.1),
+    # which is how a bridge-network container reaches a service on the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Explicit resolvers. The host runs systemd-resolved, whose stub listens on a
+    # loopback address (127.0.0.53/127.0.0.54) that a container cannot reach from
+    # its own network namespace — every upstream provider lookup then fails with
+    # `getaddrinfo EAI_AGAIN`. Override with DNS_SERVERS in .env for a LAN resolver.
+    dns:
+      - ${DNS_PRIMARY:-1.1.1.1}
+      - ${DNS_SECONDARY:-8.8.8.8}
+    # Loopback-only: nginx (config/nginx/omniroute.krishi.cloud.conf) is the
+    # sole ingress and terminates TLS. Binding 0.0.0.0 here would expose the
+    # dashboard and API on every interface, bypassing TLS entirely.
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-20128}:${DASHBOARD_PORT:-20128}"
+      - "127.0.0.1:${API_PORT:-20129}:${API_PORT:-20129}"
+      - "127.0.0.1:${LIVE_WS_PORT:-20132}:${LIVE_WS_PORT:-20132}"
+    # Data mount. Default is the isolated named volume (recommended for a server).
+    # Set OMNIROUTE_DATA_MOUNT to an absolute host path to bind-mount an existing
+    # install instead — e.g. OMNIROUTE_DATA_MOUNT=/home/syedamirali/.omniroute to
+    # reuse the DB that already has your providers configured.
+    #
+    # ⚠️ SQLite has one writer. Never run a host OmniRoute (npm run dev / the CLI)
+    # against the same directory while this container is up — concurrent writers on
+    # a WAL database corrupt it. Stop one before starting the other.
+    volumes:
+      - ${OMNIROUTE_DATA_MOUNT:-omniroute-prod-data}:/app/data
+    healthcheck:
+      test: ["CMD", "node", "healthcheck.mjs"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  omniroute-prod-data:
+    name: omniroute-prod-data

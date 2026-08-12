@@ -46,8 +46,83 @@
  * fail-open, so this never throws into the install.
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+
+/** Native payloads that a JS-only file trace silently drops (.node addons, shared libraries). */
+const NATIVE_ASSET_RE = /\.(node|dylib|dll|so(\.\d+)*)$/;
+
+/**
+ * Collect native asset paths under `dir`, relative to it.
+ *
+ * @param {string} dir absolute directory to walk
+ * @param {string} [base] internal — walk root for relativization
+ * @returns {string[]} relative paths of native assets
+ */
+function listNativeAssets(dir, base = dir) {
+  const found = [];
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return found; // unreadable — nothing to compare
+  }
+
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...listNativeAssets(full, base));
+    } else if (NATIVE_ASSET_RE.test(entry.name)) {
+      found.push(relative(base, full));
+    }
+  }
+  return found;
+}
+
+/**
+ * Is a destination package usable, or only a husk?
+ *
+ * Next.js file tracing can materialize a package directory in the standalone output that is missing
+ * the payload it never traced (the SLM stack is reached through dynamic `import()`). Two shapes show
+ * up, and the old bare `existsSync` no-clobber check below accepted both:
+ *
+ *  1. Manifest only — `@atjsh/llmlingua-2` arrives with `package.json` but no `dist/`, so the
+ *     declared `main` points at a file that does not exist.
+ *  2. JS traced, natives dropped — `onnxruntime-node` arrives with a working `dist/index.js` but
+ *     without `bin/**\/*.so`, so `main` resolves and the package still dies at dlopen with
+ *     `libonnxruntime.so.1: cannot open shared object file`.
+ *
+ * A package counts as complete only when a DECLARED `main` resolves AND every native asset present
+ * in the source package is also present in the destination. Packages that ship no `main` and no
+ * natives (exports-only, or the pinned `@huggingface/transformers` instance the no-clobber contract
+ * protects) are always complete, so the pinned-instance guarantee is unchanged.
+ *
+ * @param {string} pkgDir absolute path to the destination package directory
+ * @param {string} [srcDir] absolute path to the source package, for the native-asset comparison
+ * @returns {boolean} true when the destination package needs no refill
+ */
+function isPackagePayloadComplete(pkgDir, srcDir) {
+  if (!existsSync(pkgDir)) return false;
+
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+  } catch {
+    return false; // no readable manifest — a husk, refill it
+  }
+
+  if (typeof manifest.main === "string" && manifest.main.length > 0) {
+    if (!existsSync(join(pkgDir, manifest.main))) return false;
+  }
+
+  if (srcDir && existsSync(srcDir)) {
+    for (const asset of listNativeAssets(srcDir)) {
+      if (!existsSync(join(pkgDir, asset))) return false;
+    }
+  }
+
+  return true;
+}
 
 /**
  * Entry packages of the SLM optional stack (the closure roots). `@huggingface/transformers` is
@@ -129,9 +204,7 @@ export function colocateLlmlinguaOptionals({
   if (!existsSync(targetNm)) {
     return {
       skipped: true,
-      reason: targetNodeModulesDir
-        ? "no target node_modules"
-        : "no standalone dist/node_modules",
+      reason: targetNodeModulesDir ? "no target node_modules" : "no standalone dist/node_modules",
     };
   }
 
@@ -146,7 +219,7 @@ export function colocateLlmlinguaOptionals({
   // populated bundle must still receive any missing transitive dependencies.
   if (
     closure.length > 0 &&
-    closure.every((name) => existsSync(join(targetNm, name)))
+    closure.every((name) => isPackagePayloadComplete(join(targetNm, name), join(rootNm, name)))
   ) {
     return { skipped: true, reason: "already co-located" };
   }
@@ -155,16 +228,18 @@ export function colocateLlmlinguaOptionals({
 
   for (const name of closure) {
     const dest = join(targetNm, name);
-    if (existsSync(dest)) continue;
+    const src = join(rootNm, name);
+    if (isPackagePayloadComplete(dest, src)) continue;
 
     try {
       mkdirSync(dirname(dest), { recursive: true });
-      cpSync(join(rootNm, name), dest, { recursive: true });
+      // `force: false` makes this a GAP-FILL: missing files (an untraced `dist/`, a dropped
+      // `bin/**/*.so`) are added while every file the trace already placed is left untouched.
+      // That keeps the no-clobber contract intact even when refilling a partially traced package.
+      cpSync(src, dest, { recursive: true, force: false, errorOnExist: false });
       copied++;
     } catch (err) {
-      log(
-        `  ⚠️  LLMLingua optional co-location failed for ${name}: ${err.message}`
-      );
+      log(`  ⚠️  LLMLingua optional co-location failed for ${name}: ${err.message}`);
     }
   }
 

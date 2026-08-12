@@ -138,5 +138,6 @@
     "**/*-worktree-*": true,
     "**/*-issues-*": true,
     "**/*-reorg*": true
-  }
+  },
+  "cSpell.words": ["getaddrinfo", "healthcheck", "omniroute"]
 }

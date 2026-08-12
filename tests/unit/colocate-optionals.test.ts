@@ -125,6 +125,79 @@ test("colocateLlmlinguaOptionals copies the closure into dist and never clobbers
   }
 });
 
+test("colocateLlmlinguaOptionals refills a husk package left by Next file tracing", () => {
+  const root = mkdtempSync(join(tmpdir(), "omniroute-colocate-husk-"));
+  try {
+    buildRoot(root);
+    const distNm = join(root, "dist", "node_modules");
+    mkPkg(distNm, "@huggingface/transformers", { version: "3.5.2" });
+
+    // Next's tracer materializes the manifest but never the dynamically imported payload:
+    // a declared `main` pointing at a file that does not exist. The old existsSync no-clobber
+    // check treated this as co-located and shipped a bundle that dies on require.resolve.
+    mkPkg(distNm, "@atjsh/llmlingua-2", { main: "dist/index.js" });
+    assert.ok(!existsSync(join(distNm, "@atjsh", "llmlingua-2", "dist", "index.js")));
+
+    const result = colocateLlmlinguaOptionals({ rootDir: root });
+
+    assert.equal(result.skipped, false);
+    assert.ok(
+      existsSync(join(distNm, "@atjsh", "llmlingua-2", "dist", "index.js")),
+      "husk must be refilled with the real payload"
+    );
+    // The pinned instance is still protected — a husk refill must not widen into a clobber.
+    const distTransformers = JSON.parse(
+      readFileSync(join(distNm, "@huggingface", "transformers", "package.json"), "utf8")
+    );
+    assert.equal(distTransformers.version, "3.5.2", "dist transformers must remain 3.5.2");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("colocateLlmlinguaOptionals refills native assets dropped by a JS-only trace", () => {
+  const root = mkdtempSync(join(tmpdir(), "omniroute-colocate-native-"));
+  try {
+    buildRoot(root);
+    const rootNm = join(root, "node_modules");
+    const distNm = join(root, "dist", "node_modules");
+
+    // A native package in the closure: JS entry + a shared library beside it.
+    mkPkg(rootNm, "es-toolkit", {
+      dependencies: { "onnxruntime-node": "1.0.0" },
+    });
+    mkPkg(
+      rootNm,
+      "onnxruntime-node",
+      { main: "dist/index.js" },
+      {
+        "dist/index.js": "module.exports = {};\n",
+        "bin/napi-v3/linux/x64/libonnxruntime.so.1": "ELF",
+      }
+    );
+
+    // Next traced the JS but not the .so — `main` resolves, dlopen would fail at runtime.
+    mkPkg(distNm, "onnxruntime-node", { main: "dist/index.js" }, { "dist/index.js": "traced\n" });
+    mkPkg(distNm, "@huggingface/transformers", { version: "3.5.2" });
+
+    const result = colocateLlmlinguaOptionals({ rootDir: root });
+
+    assert.equal(result.skipped, false);
+    assert.ok(
+      existsSync(join(distNm, "onnxruntime-node", "bin/napi-v3/linux/x64/libonnxruntime.so.1")),
+      "dropped native asset must be refilled"
+    );
+    // Gap-fill, not clobber: the already-traced JS file survives untouched.
+    assert.equal(
+      readFileSync(join(distNm, "onnxruntime-node", "dist", "index.js"), "utf8"),
+      "traced\n",
+      "traced file must not be overwritten by the refill"
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("colocateLlmlinguaOptionals is idempotent (second run is a no-op)", () => {
   const root = mkdtempSync(join(tmpdir(), "omniroute-colocate-idem-"));
   try {

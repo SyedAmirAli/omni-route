@@ -36,6 +36,12 @@ RUN --mount=type=cache,id=apt-cache,target=/var/cache/apt,sharing=locked \
   && rm -rf /var/lib/apt/lists/*
 
 COPY package*.json ./
+# The repo-root .npmrc carries the ECONNRESET retry budget (fetch-retries=5,
+# fetch-retry-maxtimeout=120000) added after the v3.8.41 publish failure. Without
+# copying it here, `npm ci` inside Docker falls back to npm's 2-retry default and
+# a transient registry socket reset kills a 12-minute install outright. It is NOT
+# matched by any .dockerignore rule — it was simply never copied.
+COPY .npmrc ./
 # Workspace package manifests MUST be present before `npm ci` so npm materializes
 # the workspace and installs its *workspace-only* deps (e.g. safe-regex,
 # @toon-format/toon — declared in open-sse/package.json, not hoisted to root).
@@ -45,6 +51,16 @@ COPY open-sse/package.json ./open-sse/package.json
 COPY scripts/build/postinstall.mjs ./scripts/build/postinstall.mjs
 COPY scripts/build/postinstallSupport.mjs ./scripts/build/postinstallSupport.mjs
 COPY scripts/build/native-binary-compat.mjs ./scripts/build/native-binary-compat.mjs
+# Optional vendored native binaries. When vendor/tls-client/ holds the platform
+# .so, the npm ci layer below uses it instead of calling the bogdanfinn/tls-client
+# GitHub Releases API — which is capped at 60 req/h for unauthenticated clients
+# and hard-fails the build once exhausted (#7802). The postinstall script sends no
+# Authorization header, so a token cannot raise that cap. Empty vendor/ falls back
+# to the original network fetch, so upstream behavior is unchanged.
+# Refresh with:
+#   gh release download <tag> --repo bogdanfinn/tls-client \
+#     --pattern 'tls-client-linux-ubuntu-amd64-*.so' -D vendor/tls-client/
+COPY vendor/ /opt/vendor/
 ENV NPM_CONFIG_LEGACY_PEER_DEPS=true
 # --ignore-scripts blocks broad dependency install/postinstall hooks, closing
 # the supply-chain attack surface where a transitive dep can run arbitrary code
@@ -81,7 +97,10 @@ RUN --mount=type=cache,id=npm-cache,target=/root/.npm \
   && (cd node_modules/better-sqlite3 \
       && node /usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js rebuild) \
   && node -e "require('better-sqlite3')(':memory:').close()" \
-  && node node_modules/tls-client-node/scripts/postinstall.js \
+  && mkdir -p node_modules/tls-client-node/bin \
+  && (cp /opt/vendor/tls-client/*.so node_modules/tls-client-node/bin/ 2>/dev/null || true) \
+  && (test -n "$(find node_modules/tls-client-node/bin -mindepth 1 -print -quit 2>/dev/null)" \
+      || node node_modules/tls-client-node/scripts/postinstall.js) \
   && (test -n "$(find node_modules/tls-client-node/bin -mindepth 1 -print -quit 2>/dev/null)" \
       || (echo "tls-client-node native binary missing after postinstall — GitHub API fetch likely rate-limited or failed (#7802)" >&2 && exit 1))
 
